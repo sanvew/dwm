@@ -58,7 +58,6 @@ static const Layout layouts[] = {
 #define STACKKEYS(MOD,ACTION) \
 	{ MOD, XK_j,     ACTION##stack, {.i = INC(+1) } }, \
 	{ MOD, XK_k,     ACTION##stack, {.i = INC(-1) } }, \
-	{ MOD, XK_grave, ACTION##stack, {.i = PREVSEL } }, \
 
 #define STATUSBAR "dwmblocks"
 
@@ -90,9 +89,8 @@ ResourcePref resources[] = {
 static const Key keys[] = {
 	/* modifier                     key        function        argument */
 	/* command and menus (dmenu) launch */
-	{ MODKEY,                       XK_p,      spawn,          {.v = dmenucmd } },
 	{ MODKEY,                       XK_Delete, spawn,          {.v = (const char*[]){ "dmenu-power", NULL }} },
-	{ MODKEY,                       XK_n,      spawn,          {.v = (const char*[]){ "logseq", NULL }} },
+	{ MODKEY,                       XK_p,      spawn,          {.v = (const char*[]){ "dmenu-gopass", NULL }} },
 	{ MODKEY|ShiftMask,             XK_Return, spawn,          {.v = termcmd } },
 	{ MODKEY,                       XK_b,      togglebar,      {0} },
 	/* moving around and manipulating windows (clients) */
