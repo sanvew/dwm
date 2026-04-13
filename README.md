@@ -12,6 +12,7 @@
 - [fixborders(alpha)](https://dwm.suckless.org/patches/alpha/) - make borders opaque
 - [swallow](https://dwm.suckless.org/patches/swallow/) - "swallow" terminal window when gui app launches
 - [xresources](https://dwm.suckless.org/patches/xresources/) - load font and colors from .Xresources
+- [pertag](https://dwm.suckless.org/patches/pertag/) - set layout per tag
 
 ## Installation
 Installed into the `~/.local/bin`
