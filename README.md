@@ -13,6 +13,7 @@
 - [swallow](https://dwm.suckless.org/patches/swallow/) - "swallow" terminal window when gui app launches
 - [xresources](https://dwm.suckless.org/patches/xresources/) - load font and colors from .Xresources
 - [pertag](https://dwm.suckless.org/patches/pertag/) - set layout per tag
+- [status2d](https://dwm.suckless.org/patches/status2d/) - statusbar color
 
 ## Installation
 Installed into the `~/.local/bin`
