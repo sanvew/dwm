@@ -91,6 +91,7 @@ static const Key keys[] = {
 	/* command and menus (dmenu) launch */
 	{ MODKEY,                       XK_Delete, spawn,          {.v = (const char*[]){ "dmenu-power", NULL }} },
 	{ MODKEY,                       XK_p,      spawn,          {.v = (const char*[]){ "dmenu-gopass", NULL }} },
+	{ MODKEY,                       XK_s,      spawn,          {.v = (const char*[]){ "dmenu-screencapture", NULL }} },
 	{ MODKEY|ShiftMask,             XK_Return, spawn,          {.v = termcmd } },
 	{ MODKEY,                       XK_b,      togglebar,      {0} },
 	/* moving around and manipulating windows (clients) */
