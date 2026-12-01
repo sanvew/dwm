@@ -34,6 +34,14 @@ static const Rule rules[] = {
 	{ NULL,            NULL,     "Event Tester",                   0,         0,          0,           1,        -1 }, /* xev */
 };
 
+#ifdef XRANDR_HOTPLUG
+static const MonitorRule monrules[] = {
+	/* name            serial     position */
+	{ "DELL SE2723DS", "CCCKQT3", MonTop },
+};
+static const int monpos = MonRight; /* MonTop, MonBottom, MonLeft or MonRight of the primary */
+#endif /* XRANDR_HOTPLUG */
+
 /* layout(s) */
 static float mfact     = 0.55; /* factor of master area size [0.05..0.95] */
 static int nmaster     = 1;    /* number of clients in master area */
@@ -91,6 +99,7 @@ static const Key keys[] = {
 	/* command and menus (dmenu) launch */
 	{ MODKEY,                       XK_Delete, spawn,          {.v = (const char*[]){ "dmenu-power", NULL }} },
 	{ MODKEY,                       XK_p,      spawn,          {.v = (const char*[]){ "dmenu-gopass", NULL }} },
+	{ MODKEY,                       XK_o,      spawn,          {.v = (const char*[]){ "dmenu-gopass-totp", NULL }} },
 	{ MODKEY,                       XK_s,      spawn,          {.v = (const char*[]){ "dmenu-screencapture", NULL }} },
 	{ MODKEY|ShiftMask,             XK_Return, spawn,          {.v = termcmd } },
 	{ MODKEY,                       XK_b,      togglebar,      {0} },

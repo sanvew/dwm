@@ -14,6 +14,8 @@
 - [xresources](https://dwm.suckless.org/patches/xresources/) - load font and colors from .Xresources
 - [pertag](https://dwm.suckless.org/patches/pertag/) - set layout per tag
 - [status2d](https://dwm.suckless.org/patches/status2d/) - statusbar color
+- [xrandrhotplug](./.patches/dwm-xrandrhotplug-20261129-1563572.diff) - disables monitor on unplug and moves windows to
+  primary monitor
 
 ## Installation
 Installed into the `~/.local/bin`

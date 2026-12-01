@@ -40,6 +40,9 @@
 #ifdef XINERAMA
 #include <X11/extensions/Xinerama.h>
 #endif /* XINERAMA */
+#ifdef XRANDR_HOTPLUG
+#include <X11/extensions/Xrandr.h>
+#endif /* XRANDR_HOTPLUG */
 #include <X11/Xft/Xft.h>
 #include <X11/Xlib-xcb.h>
 #include <xcb/res.h>
@@ -79,6 +82,9 @@ enum { NetSupported, NetWMName, NetWMState, NetWMCheck,
 enum { WMProtocols, WMDelete, WMState, WMTakeFocus, WMLast }; /* default atoms */
 enum { ClkTagBar, ClkLtSymbol, ClkStatusText, ClkWinTitle,
        ClkClientWin, ClkRootWin, ClkLast }; /* clicks */
+#ifdef XRANDR_HOTPLUG
+enum { MonTop, MonBottom, MonLeft, MonRight }; /* monitor placement */
+#endif /* XRANDR_HOTPLUG */
 
 typedef union {
 	int i;
@@ -111,6 +117,9 @@ struct Client {
 	Client *snext;
 	Client *swallowing;
 	Monitor *mon;
+#ifdef XRANDR_HOTPLUG
+	Monitor *origmon; /* monitor it lived on before an unplug, NULL if none */
+#endif /* XRANDR_HOTPLUG */
 	Window win;
 };
 
@@ -125,6 +134,43 @@ typedef struct {
 	const char *symbol;
 	void (*arrange)(Monitor *);
 } Layout;
+
+#ifdef XRANDR_HOTPLUG
+/* monitor identity read from EDID; two monitors match when every field is equal */
+typedef struct {
+	char mfg[4];            /* manufacturer id, bytes 8-9, "" without EDID */
+	unsigned short model;   /* product code, bytes 10-11 */
+	unsigned int serialno;  /* numeric serial, bytes 12-15, 0 if unset */
+	char name[14];          /* display product name, descriptor 0xfc */
+	char serial[14];        /* display product serial, descriptor 0xff */
+} MonitorId;
+
+/* a lit output as dwm sees it */
+typedef struct {
+	RROutput output;        /* None when RandR reports nothing lit */
+	int x, y, w, h;         /* crtc geometry */
+	unsigned int modew, modeh, rate; /* mode size and refresh rate in mHz */
+	Rotation rotation;
+} Head;
+
+/* a monitor that was unplugged, kept until it comes back */
+typedef struct SavedMon SavedMon;
+struct SavedMon {
+	MonitorId id;           /* which physical monitor */
+	int x, y;               /* position in the X screen */
+	unsigned int w, h;      /* resolution it ran at */
+	unsigned int rate;      /* refresh rate in mHz */
+	Rotation rotation;
+	Monitor *mon;           /* the detached Monitor: tags, layouts, pertag, mfact */
+	SavedMon *next;
+};
+
+typedef struct {
+	const char *name;       /* EDID display product name */
+	const char *serial;     /* EDID display product serial, NULL matches any */
+	int position;           /* relative to the primary monitor */
+} MonitorRule;
+#endif /* XRANDR_HOTPLUG */
 
 typedef struct Pertag Pertag;
 struct Monitor {
@@ -147,6 +193,12 @@ struct Monitor {
 	Window barwin;
 	const Layout *lt[2];
 	Pertag *pertag;
+#ifdef XRANDR_HOTPLUG
+	RROutput output;      /* connector it is on, None without RandR */
+	MonitorId id;         /* read on connect, EDID is gone after unplug */
+	unsigned int modew, modeh, rate; /* mode it runs at, rate in mHz */
+	Rotation rotation;
+#endif /* XRANDR_HOTPLUG */
 };
 
 typedef struct {
@@ -266,6 +318,7 @@ static void updatebarpos(Monitor *m);
 static void updatebars(void);
 static void updateclientlist(void);
 static int updategeom(void);
+static void updatemons(void);
 static void updatenumlockmask(void);
 static void updatesizehints(Client *c);
 static void updatestatus(void);
@@ -289,6 +342,25 @@ static int isdescprocess(pid_t p, pid_t c);
 static Client *swallowingclient(Window w);
 static Client *termforwin(const Client *c);
 static pid_t winpid(Window w);
+#ifdef XRANDR_HOTPLUG
+static int enableoutput(XRRScreenResources *res, RROutput output, XRROutputInfo *info,
+		XRRModeInfo *mi, int x, int y, Rotation rot);
+static XRRModeInfo *findmode(XRRScreenResources *res, XRROutputInfo *info,
+		unsigned int w, unsigned int h, unsigned int rate);
+static int fitscreen(int w, int h);
+static int getheads(Head **heads);
+static XRRModeInfo *modeinfo(XRRScreenResources *res, RRMode id);
+static unsigned int moderefresh(const XRRModeInfo *mi);
+static int placeoutput(XRRScreenResources *res, RROutput output, XRROutputInfo *info, int pos);
+static void plug(XRRScreenResources *res, RROutput output, XRROutputInfo *info);
+static int readedid(RROutput output, MonitorId *id);
+static void restoreclients(void);
+static void rrnotify(XEvent *e);
+static int sameid(const MonitorId *a, const MonitorId *b);
+static void savemon(Monitor *m);
+static Monitor *takesaved(const MonitorId *id);
+static void updateoutputs(int hotplug);
+#endif /* XRANDR_HOTPLUG */
 
 /* variables */
 static const char broken[] = "broken";
@@ -327,6 +399,13 @@ static Display *dpy;
 static Drw *drw;
 static Monitor *mons, *selmon;
 static Window root, wmcheckwin;
+#ifdef XRANDR_HOTPLUG
+static int rrevbase = -1;          /* RandR event base, -1 without RandR 1.3 */
+static Atom edidatom;
+static RROutput connected[16];     /* outputs connected at the last RandR event */
+static int nconnected;
+static SavedMon *savedmons;        /* unplugged monitors, newest first */
+#endif /* XRANDR_HOTPLUG */
 
 static xcb_connection_t *xcon;
 
@@ -640,6 +719,9 @@ cleanup(void)
 	Arg a = {.ui = ~0};
 	Layout foo = { "", NULL };
 	Monitor *m;
+#ifdef XRANDR_HOTPLUG
+	SavedMon *s;
+#endif /* XRANDR_HOTPLUG */
 	size_t i;
 
 	view(&a);
@@ -650,6 +732,13 @@ cleanup(void)
 	XUngrabKey(dpy, AnyKey, AnyModifier, root);
 	while (mons)
 		cleanupmon(mons);
+#ifdef XRANDR_HOTPLUG
+	while ((s = savedmons)) {
+		savedmons = s->next;
+		cleanupmon(s->mon);
+		free(s);
+	}
+#endif /* XRANDR_HOTPLUG */
 	for (i = 0; i < CurLast; i++)
 		drw_cur_free(drw, cursor[i]);
 	for (i = 0; i < LENGTH(colors); i++)
@@ -671,10 +760,14 @@ cleanupmon(Monitor *mon)
 		mons = mons->next;
 	else {
 		for (m = mons; m && m->next != mon; m = m->next);
-		m->next = mon->next;
+		if (m) /* removed and saved monitors are not in mons */
+			m->next = mon->next;
 	}
-	XUnmapWindow(dpy, mon->barwin);
-	XDestroyWindow(dpy, mon->barwin);
+	if (mon->barwin) {
+		XUnmapWindow(dpy, mon->barwin);
+		XDestroyWindow(dpy, mon->barwin);
+	}
+	free(mon->pertag);
 	free(mon);
 }
 
@@ -719,8 +812,6 @@ configure(Client *c)
 void
 configurenotify(XEvent *e)
 {
-	Monitor *m;
-	Client *c;
 	XConfigureEvent *ev = &e->xconfigure;
 	int dirty;
 
@@ -729,18 +820,8 @@ configurenotify(XEvent *e)
 		dirty = (sw != ev->width || sh != ev->height);
 		sw = ev->width;
 		sh = ev->height;
-		if (updategeom() || dirty) {
-			drw_resize(drw, sw, bh);
-			updatebars();
-			for (m = mons; m; m = m->next) {
-				for (c = m->clients; c; c = c->next)
-					if (c->isfullscreen)
-						resizeclient(c, m->mx, m->my, m->mw, m->mh);
-				XMoveResizeWindow(dpy, m->barwin, m->wx, m->by, m->ww, bh);
-			}
-			focus(NULL);
-			arrange(NULL);
-		}
+		if (updategeom() || dirty)
+			updatemons();
 	}
 }
 
@@ -1779,7 +1860,13 @@ run(void)
 	/* main event loop */
 	XSync(dpy, False);
 	while (running && !XNextEvent(dpy, &ev))
+#ifdef XRANDR_HOTPLUG
+		if (rrevbase >= 0 && ev.type == rrevbase + RRNotify)
+			rrnotify(&ev);
+		else if (ev.type < LASTEvent && handler[ev.type])
+#else
 		if (handler[ev.type])
+#endif /* XRANDR_HOTPLUG */
 			handler[ev.type](&ev); /* call handler */
 }
 
@@ -1819,6 +1906,9 @@ sendmon(Client *c, Monitor *m)
 	detach(c);
 	detachstack(c);
 	c->mon = m;
+#ifdef XRANDR_HOTPLUG
+	c->origmon = NULL; /* moved by hand, stays where it was put */
+#endif /* XRANDR_HOTPLUG */
 	c->tags = m->tagset[m->seltags]; /* assign tags of target monitor */
 	attachBelow(c);
 	attachstack(c);
@@ -1934,6 +2024,9 @@ void
 setup(void)
 {
 	int i;
+#ifdef XRANDR_HOTPLUG
+	int major, minor;
+#endif /* XRANDR_HOTPLUG */
 	XSetWindowAttributes wa;
 	Atom utf8string;
 	struct sigaction sa;
@@ -1960,6 +2053,14 @@ setup(void)
 		die("no fonts could be loaded.");
 	lrpad = drw->fonts->h;
 	bh = drw->fonts->h + 2;
+#ifdef XRANDR_HOTPLUG
+	if (XRRQueryExtension(dpy, &rrevbase, &i) && XRRQueryVersion(dpy, &major, &minor) && (major > 1 || minor >= 3)) {
+		edidatom = XInternAtom(dpy, RR_PROPERTY_RANDR_EDID, False);
+		XRRSelectInput(dpy, root, RROutputChangeNotifyMask);
+		updateoutputs(0);
+	} else
+		rrevbase = -1;
+#endif /* XRANDR_HOTPLUG */
 	updategeom();
 	/* init atoms */
 	utf8string = XInternAtom(dpy, "UTF8_STRING", False);
@@ -2406,6 +2507,101 @@ updategeom(void)
 {
 	int dirty = 0;
 
+#ifdef XRANDR_HOTPLUG
+	if (rrevbase >= 0) {
+		int i, j, n;
+		Client *c;
+		Monitor *m, *next, *stale = NULL, **hm;
+		MonitorId id;
+		Head *heads;
+
+		n = getheads(&heads);
+		hm = ecalloc(n, sizeof(Monitor *));
+		/* monitors whose output is still lit keep their place */
+		for (i = 0; i < n; i++)
+			for (m = mons; m && !hm[i]; m = m->next)
+				if (m->output == heads[i].output)
+					hm[i] = m;
+		/* a new output: a monitor that switched ports, one that came back, or a new one */
+		for (i = 0; i < n; i++) {
+			if (hm[i])
+				continue;
+			readedid(heads[i].output, &id);
+			for (m = mons; m; m = m->next) {
+				for (j = 0; j < n && hm[j] != m; j++);
+				if (j == n && sameid(&m->id, &id))
+					break;
+			}
+			if (!m && !(m = takesaved(&id)))
+				m = createmon();
+			m->output = heads[i].output;
+			m->id = id;
+			hm[i] = m;
+			dirty = 1;
+		}
+		/* relink in head order, primary first */
+		for (m = mons; m; m = next) {
+			next = m->next;
+			for (i = 0; i < n && hm[i] != m; i++);
+			if (i == n) {
+				m->next = stale;
+				stale = m;
+			}
+		}
+		for (i = 0; i < n; i++) {
+			m = hm[i];
+			m->next = i + 1 < n ? hm[i + 1] : NULL;
+			if (m->num != i
+			|| heads[i].x != m->mx || heads[i].y != m->my
+			|| heads[i].w != m->mw || heads[i].h != m->mh)
+			{
+				dirty = 1;
+				/* floating windows move along with their monitor */
+				for (c = m->clients; c && m->mw; c = c->next) {
+					c->x += heads[i].x - m->mx;
+					c->y += heads[i].y - m->my;
+				}
+				m->num = i;
+				m->mx = m->wx = heads[i].x;
+				m->my = m->wy = heads[i].y;
+				m->mw = m->ww = heads[i].w;
+				m->mh = m->wh = heads[i].h;
+				updatebarpos(m);
+			}
+			m->modew = heads[i].modew;
+			m->modeh = heads[i].modeh;
+			m->rate = heads[i].rate;
+			m->rotation = heads[i].rotation;
+		}
+		mons = hm[0];
+		/* removed monitors: windows go to the primary, monitors with EDID are kept */
+		while ((m = stale)) {
+			stale = m->next;
+			dirty = 1;
+			while ((c = m->clients)) {
+				m->clients = c->next;
+				detachstack(c);
+				/* floating windows keep their place relative to the monitor */
+				c->x += mons->mx - m->mx;
+				c->y += mons->my - m->my;
+				c->mon = mons;
+				c->origmon = m->id.mfg[0] ? m : NULL;
+				attachBelow(c);
+				attachstack(c);
+				setclienttagprop(c);
+			}
+			if (m == selmon)
+				selmon = mons;
+			if (m->id.mfg[0])
+				savemon(m);
+			else
+				cleanupmon(m);
+		}
+		restoreclients();
+		free(hm);
+		free(heads);
+	} else
+#endif /* XRANDR_HOTPLUG */
 #ifdef XINERAMA
 	if (XineramaIsActive(dpy)) {
 		int i, j, n, nn;
@@ -2452,7 +2648,6 @@ updategeom(void)
 				m->clients = c->next;
 				detachstack(c);
 				c->mon = mons;
-				attach(c);
 				attachBelow(c);
 				attachstack(c);
 			}
@@ -2478,6 +2673,24 @@ updategeom(void)
 		selmon = wintomon(root);
 	}
 	return dirty;
+}
+
+void
+updatemons(void)
+{
+	Monitor *m;
+	Client *c;
+
+	drw_resize(drw, sw, bh);
+	updatebars();
+	for (m = mons; m; m = m->next) {
+		for (c = m->clients; c; c = c->next)
+			if (c->isfullscreen)
+				resizeclient(c, m->mx, m->my, m->mw, m->mh);
+		XMoveResizeWindow(dpy, m->barwin, m->wx, m->by, m->ww, bh);
+	}
+	focus(NULL);
+	arrange(NULL);
 }
 
 void
@@ -2784,6 +2997,414 @@ swallowingclient(Window w)
 
 	return NULL;
 }
+
+#ifdef XRANDR_HOTPLUG
+int
+enableoutput(XRRScreenResources *res, RROutput output, XRROutputInfo *info,
+	XRRModeInfo *mi, int x, int y, Rotation rot)
+{
+	XRRCrtcInfo *ci;
+	RRCrtc crtc = None;
+	int i, w, h;
+
+	if (!mi)
+		return 0;
+	for (i = 0; i < info->ncrtc && !crtc; i++)
+		if ((ci = XRRGetCrtcInfo(dpy, res, info->crtcs[i]))) {
+			if (!ci->noutput)
+				crtc = info->crtcs[i];
+			XRRFreeCrtcInfo(ci);
+		}
+	if (!rot)
+		rot = RR_Rotate_0;
+	w = rot & (RR_Rotate_90|RR_Rotate_270) ? mi->height : mi->width;
+	h = rot & (RR_Rotate_90|RR_Rotate_270) ? mi->width : mi->height;
+	return crtc && fitscreen(x + w, y + h)
+		&& XRRSetCrtcConfig(dpy, res, crtc, CurrentTime, x, y, mi->id, rot,
+			&output, 1) == RRSetConfigSuccess;
+}
+
+XRRModeInfo *
+findmode(XRRScreenResources *res, XRROutputInfo *info,
+	unsigned int w, unsigned int h, unsigned int rate)
+{
+	XRRModeInfo *mi, *best = NULL;
+	unsigned int r, d, bestd = ~0U;
+	int i;
+
+	for (i = 0; i < info->nmode; i++) {
+		if (!(mi = modeinfo(res, info->modes[i])) || mi->width != w || mi->height != h)
+			continue;
+		r = moderefresh(mi);
+		if ((d = r > rate ? r - rate : rate - r) < bestd) {
+			best = mi;
+			bestd = d;
+		}
+	}
+	/* otherwise the preferred mode, it is listed first */
+	if (!best && info->nmode)
+		best = modeinfo(res, info->modes[0]);
+	return best;
+}
+
+int
+fitscreen(int w, int h)
+{
+	XWindowAttributes wa;
+	int minw, minh, maxw, maxh;
+
+	if (!XGetWindowAttributes(dpy, root, &wa))
+		return 0;
+	if (w <= wa.width && h <= wa.height)
+		return 1;
+	/* only grow, the outputs that stay lit must keep fitting */
+	w = MAX(w, wa.width);
+	h = MAX(h, wa.height);
+	if (!XRRGetScreenSizeRange(dpy, root, &minw, &minh, &maxw, &maxh) || w > maxw || h > maxh)
+		return 0;
+	XRRSetScreenSize(dpy, root, w, h, /* keep the dpi */
+		w * DisplayWidthMM(dpy, screen) / DisplayWidth(dpy, screen),
+		h * DisplayHeightMM(dpy, screen) / DisplayHeight(dpy, screen));
+	return 1;
+}
+
+/* connected and lit outputs, primary first; returns how many, at least 1 */
+int
+getheads(Head **heads)
+{
+	XRRScreenResources *res;
+	XRROutputInfo *info;
+	XRRCrtcInfo *ci;
+	XRRModeInfo *mi;
+	RROutput primary;
+	Head *h;
+	int i, j, n = 0;
+
+	res = XRRGetScreenResourcesCurrent(dpy, root);
+	*heads = h = ecalloc(res && res->noutput ? res->noutput : 1, sizeof(Head));
+	primary = XRRGetOutputPrimary(dpy, root);
+	for (i = 0; res && i < res->noutput; i++) {
+		if (!(info = XRRGetOutputInfo(dpy, res, res->outputs[i])))
+			continue;
+		/* an unplugged output may still be lit, it does not count */
+		if (info->connection == RR_Connected && info->crtc
+		&& (ci = XRRGetCrtcInfo(dpy, res, info->crtc))) {
+			/* only consider unique geometries as separate screens */
+			for (j = 0; j < n && (h[j].x != ci->x || h[j].y != ci->y
+			|| h[j].w != (int)ci->width || h[j].h != (int)ci->height); j++);
+			if (j == n) {
+				if (res->outputs[i] == primary && n) {
+					h[n] = h[0];
+					j = 0;
+				}
+				h[j] = (Head){ res->outputs[i], ci->x, ci->y, ci->width, ci->height };
+				h[j].rotation = ci->rotation;
+				if ((mi = modeinfo(res, ci->mode))) {
+					h[j].modew = mi->width;
+					h[j].modeh = mi->height;
+					h[j].rate = moderefresh(mi);
+				}
+				n++;
+			}
+			XRRFreeCrtcInfo(ci);
+		}
+		XRRFreeOutputInfo(info);
+	}
+	if (res)
+		XRRFreeScreenResources(res);
+	if (!n) { /* nothing lit, cover the whole screen */
+		h[0] = (Head){ None, 0, 0, sw, sh };
+		n = 1;
+	}
+	return n;
+}
+
+XRRModeInfo *
+modeinfo(XRRScreenResources *res, RRMode id)
+{
+	int i;
+
+	for (i = 0; i < res->nmode; i++)
+		if (res->modes[i].id == id)
+			return &res->modes[i];
+	return NULL;
+}
+
+unsigned int
+moderefresh(const XRRModeInfo *mi)
+{
+	if (!mi->hTotal || !mi->vTotal)
+		return 0;
+	return (unsigned long long)mi->dotClock * 1000
+		/ ((unsigned long long)mi->hTotal * mi->vTotal);
+}
+
+/* light a new monitor on one side of the primary, past every monitor already in
+ * that row or column; when it needs room above or left, all lit monitors shift */
+int
+placeoutput(XRRScreenResources *res, RROutput output, XRROutputInfo *info, int pos)
+{
+	XRROutputInfo *pi;
+	XRRCrtcInfo **ci, *p = NULL;
+	XRRModeInfo *mi;
+	RRCrtc *cid;
+	int i, n = 0, x, y, w, h, dx, dy, sw2, sh2, ok = 0;
+
+	if (!mons->output || !(mi = findmode(res, info, 0, 0, 0))
+	|| !(pi = XRRGetOutputInfo(dpy, res, mons->output)))
+		return 0;
+	/* the lit crtcs */
+	ci = ecalloc(res->ncrtc, sizeof(XRRCrtcInfo *));
+	cid = ecalloc(res->ncrtc, sizeof(RRCrtc));
+	for (i = 0; i < res->ncrtc; i++) {
+		if (!(ci[n] = XRRGetCrtcInfo(dpy, res, res->crtcs[i])))
+			continue;
+		if (!ci[n]->noutput || !ci[n]->mode) {
+			XRRFreeCrtcInfo(ci[n]);
+			continue;
+		}
+		if (res->crtcs[i] == pi->crtc)
+			p = ci[n];
+		cid[n++] = res->crtcs[i];
+	}
+	XRRFreeOutputInfo(pi);
+	if (!p)
+		goto out;
+	w = mi->width;
+	h = mi->height;
+	switch (pos) {
+	case MonTop:
+	case MonBottom: /* centered on the primary, past the column it starts */
+		x = p->x + ((int)p->width - w) / 2;
+		y = pos == MonTop ? p->y : p->y + (int)p->height;
+		for (i = 0; i < n; i++)
+			if (ci[i]->x < x + w && x < ci[i]->x + (int)ci[i]->width)
+				y = pos == MonTop ? MIN(y, ci[i]->y)
+					: MAX(y, ci[i]->y + (int)ci[i]->height);
+		if (pos == MonTop)
+			y -= h;
+		break;
+	default: /* MonLeft, MonRight: bottom aligned with the primary, past its row */
+		x = pos == MonLeft ? p->x : p->x + (int)p->width;
+		y = p->y + (int)p->height - h;
+		for (i = 0; i < n; i++)
+			if (ci[i]->y < y + h && y < ci[i]->y + (int)ci[i]->height)
+				x = pos == MonLeft ? MIN(x, ci[i]->x)
+					: MAX(x, ci[i]->x + (int)ci[i]->width);
+		if (pos == MonLeft)
+			x -= w;
+		break;
+	}
+	/* the X screen starts at 0,0: shift every lit monitor to make room */
+	dx = x < 0 ? -x : 0;
+	dy = y < 0 ? -y : 0;
+	ok = 1;
+	if (dx || dy) {
+		for (i = 0, sw2 = sh2 = 0; i < n; i++) {
+			sw2 = MAX(sw2, ci[i]->x + dx + (int)ci[i]->width);
+			sh2 = MAX(sh2, ci[i]->y + dy + (int)ci[i]->height);
+		}
+		ok = fitscreen(sw2, sh2);
+		for (i = 0; ok && i < n; i++)
+			ok = XRRSetCrtcConfig(dpy, res, cid[i], CurrentTime, ci[i]->x + dx,
+				ci[i]->y + dy, ci[i]->mode, ci[i]->rotation, ci[i]->outputs,
+				ci[i]->noutput) == RRSetConfigSuccess;
+	}
+	ok = ok && enableoutput(res, output, info, mi, x + dx, y + dy, RR_Rotate_0);
+out:
+	for (i = 0; i < n; i++)
+		XRRFreeCrtcInfo(ci[i]);
+	free(ci);
+	free(cid);
+	return ok;
+}
+
+/* light a newly connected output: where it was before, else by monrules, else at monpos */
+void
+plug(XRRScreenResources *res, RROutput output, XRROutputInfo *info)
+{
+	MonitorId id;
+	SavedMon *s;
+	int i, pos = monpos;
+
+	XGrabServer(dpy);
+	if (readedid(output, &id)) {
+		for (s = savedmons; s && !sameid(&s->id, &id); s = s->next);
+		if (s && enableoutput(res, output, info,
+				findmode(res, info, s->w, s->h, s->rate), s->x, s->y, s->rotation)) {
+			XUngrabServer(dpy);
+			return;
+		}
+		for (i = 0; i < LENGTH(monrules); i++)
+			if (!strcmp(monrules[i].name, id.name)
+			&& (!monrules[i].serial || !strcmp(monrules[i].serial, id.serial))) {
+				pos = monrules[i].position;
+				break;
+			}
+	}
+	placeoutput(res, output, info, pos);
+	XUngrabServer(dpy);
+}
+
+int
+readedid(RROutput output, MonitorId *id)
+{
+	static const unsigned char header[] = { 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 };
+	unsigned char *p = NULL;
+	unsigned long n, extra;
+	int i, j, format;
+	char *dst;
+	Atom type;
+
+	memset(id, 0, sizeof(MonitorId));
+	/* the base block, 32 * 4 bytes, has everything needed */
+	if (!output || XRRGetOutputProperty(dpy, output, edidatom, 0, 32, False, False,
+		AnyPropertyType, &type, &format, &n, &extra, &p) != Success || !p)
+		return 0;
+	if (format == 8 && n >= 128 && !memcmp(p, header, sizeof(header))) {
+		id->mfg[0] = '@' + (p[8] >> 2 & 0x1f);
+		id->mfg[1] = '@' + ((p[8] & 0x03) << 3 | p[9] >> 5);
+		id->mfg[2] = '@' + (p[9] & 0x1f);
+		id->model = p[10] | p[11] << 8;
+		id->serialno = p[12] | p[13] << 8 | p[14] << 16 | (unsigned int)p[15] << 24;
+		/* display descriptors hold name and serial as text ended by '\n' */
+		for (i = 54; i < 126; i += 18) {
+			if (p[i] || p[i + 1] || (p[i + 3] != 0xfc && p[i + 3] != 0xff))
+				continue;
+			dst = p[i + 3] == 0xfc ? id->name : id->serial;
+			for (j = 0; j < 13 && p[i + 5 + j] != '\n'; j++)
+				dst[j] = p[i + 5 + j];
+		}
+	}
+	XFree(p);
+	return id->mfg[0] != '\0';
+}
+
+/* move windows back to the monitor they lived on before an unplug, once it is back */
+void
+restoreclients(void)
+{
+	Client *c, *next;
+	Monitor *m, *o;
+
+	for (m = mons; m; m = m->next)
+		for (c = m->clients; c; c = next) {
+			next = c->next;
+			for (o = mons; o && o != c->origmon; o = o->next);
+			if (!o || o == m)
+				continue;
+			detach(c);
+			detachstack(c);
+			c->x += o->mx - m->mx;
+			c->y += o->my - m->my;
+			c->mon = o;
+			c->origmon = NULL;
+			attach(c);
+			attachstack(c);
+			setclienttagprop(c);
+		}
+}
+
+void
+rrnotify(XEvent *e)
+{
+	XEvent ev;
+
+	/* a hotplug comes as a burst of events, handle it once */
+	while (XCheckTypedEvent(dpy, rrevbase + RRNotify, &ev));
+	updateoutputs(1);
+	if (updategeom())
+		updatemons();
+}
+
+int
+sameid(const MonitorId *a, const MonitorId *b)
+{
+	return a->mfg[0] && !strcmp(a->mfg, b->mfg) && a->model == b->model
+		&& a->serialno == b->serialno && !strcmp(a->name, b->name)
+		&& !strcmp(a->serial, b->serial);
+}
+
+void
+savemon(Monitor *m)
+{
+	SavedMon *s = ecalloc(1, sizeof(SavedMon));
+
+	if (m->barwin) {
+		XUnmapWindow(dpy, m->barwin);
+		XDestroyWindow(dpy, m->barwin);
+		m->barwin = 0;
+	}
+	m->sel = NULL;
+	m->next = NULL;
+	s->id = m->id;
+	s->x = m->mx;
+	s->y = m->my;
+	s->w = m->modew;
+	s->h = m->modeh;
+	s->rate = m->rate;
+	s->rotation = m->rotation;
+	s->mon = m;
+	s->next = savedmons;
+	savedmons = s;
+}
+
+Monitor *
+takesaved(const MonitorId *id)
+{
+	SavedMon *s, **sp;
+	Monitor *m;
+
+	for (sp = &savedmons; *sp && !sameid(&(*sp)->id, id); sp = &(*sp)->next);
+	if (!(s = *sp))
+		return NULL;
+	*sp = s->next;
+	m = s->mon;
+	free(s);
+	return m;
+}
+
+/* switch off unplugged outputs, light newly connected ones */
+void
+updateoutputs(int hotplug)
+{
+	XRRScreenResources *res;
+	XRROutputInfo *info;
+	XRRCrtcInfo *ci;
+	RROutput now[LENGTH(connected)], plugged[LENGTH(connected)];
+	int i, j, n = 0, np = 0;
+
+	if (!(res = XRRGetScreenResourcesCurrent(dpy, root)))
+		return;
+	for (i = 0; i < res->noutput; i++) {
+		if (!(info = XRRGetOutputInfo(dpy, res, res->outputs[i])))
+			continue;
+		if (info->connection == RR_Connected) {
+			/* only a fresh connection; an output switched off by hand stays off */
+			for (j = 0; j < nconnected && connected[j] != res->outputs[i]; j++);
+			if (j == nconnected && !info->crtc && np < LENGTH(plugged))
+				plugged[np++] = res->outputs[i];
+			if (n < LENGTH(now))
+				now[n++] = res->outputs[i];
+		} else if (hotplug && info->crtc && (ci = XRRGetCrtcInfo(dpy, res, info->crtc))) {
+			if (ci->noutput == 1) /* leave a crtc cloned to another output */
+				XRRSetCrtcConfig(dpy, res, info->crtc, CurrentTime, 0, 0, None,
+					RR_Rotate_0, NULL, 0);
+			XRRFreeCrtcInfo(ci);
+		}
+		XRRFreeOutputInfo(info);
+	}
+	/* after the unplugged outputs gave their crtcs back */
+	for (i = 0; hotplug && i < np; i++)
+		if ((info = XRRGetOutputInfo(dpy, res, plugged[i]))) {
+			plug(res, plugged[i], info);
+			XRRFreeOutputInfo(info);
+		}
+	memcpy(connected, now, n * sizeof(RROutput));
+	nconnected = n;
+	XRRFreeScreenResources(res);
+}
+#endif /* XRANDR_HOTPLUG */
  
 Client *
 wintoclient(Window w)
